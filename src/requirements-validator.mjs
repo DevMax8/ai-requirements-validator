@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 
 const VERSION = "0.1.0";
 const DEFAULT_MODEL = "gemini-3.8-flash";
+const DEFAULT_FALLBACK_MODEL = "gemini-3.6-flash";
 const API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 const CHUNK_LINES = 100;
 const CHUNK_CHARS = 11000;
@@ -233,9 +234,16 @@ async function askGemini(prompt, schema, apiKey, model) {
     if (response.ok) break;
 
     const detail = (await response.text()).slice(0, 1000);
-    const retryable = [408, 429, 500, 502, 503, 504].includes(response.status);
+    if (response.status === 503) {
+      const error = new Error("Gemini API вернул HTTP 503: " + detail);
+      error.status = response.status;
+      throw error;
+    }
+    const retryable = [408, 429, 500, 502, 504].includes(response.status);
     if (!retryable || attempt >= MAX_API_RETRIES) {
-      throw new Error("Gemini API вернул HTTP " + response.status + ": " + detail);
+      const error = new Error("Gemini API вернул HTTP " + response.status + ": " + detail);
+      error.status = response.status;
+      throw error;
     }
 
     const retryAfter = response.headers.get("retry-after");
@@ -396,10 +404,28 @@ function verifyFinding(document, item, fallbackLocation = "") {
 async function modelReview(document, apiKey, model) {
   const extracted = [];
   let title = document.title;
+  let activeModel = model;
+  let fallbackUsed = false;
+  const fallbackModel =
+    (process.env.GEMINI_FALLBACK_MODEL || DEFAULT_FALLBACK_MODEL).trim() || DEFAULT_FALLBACK_MODEL;
+  const requestReview = async (prompt, schema) => {
+    try {
+      return await askGemini(prompt, schema, apiKey, activeModel);
+    } catch (error) {
+      if (error?.status !== 503 || fallbackUsed || fallbackModel === activeModel) throw error;
+      console.warn(
+        "Gemini " + activeModel + " HTTP 503 қайтарды. " +
+          fallbackModel + " резервтік моделіне ауысып жатырмын."
+      );
+      activeModel = fallbackModel;
+      fallbackUsed = true;
+      return askGemini(prompt, schema, apiKey, activeModel);
+    }
+  };
   const chunks = splitChunks(document);
   for (const [index, chunk] of chunks.entries()) {
     console.log("Gemini: талаптарды бөлу, фрагмент " + (index + 1) + "/" + chunks.length + ".");
-    const result = await askGemini(individualPrompt(document, chunk), individualSchema, apiKey, model);
+    const result = await requestReview(individualPrompt(document, chunk), individualSchema);
     title = String(result.document_title || title);
     if (!Array.isArray(result.requirements)) throw new Error("В ответе модели отсутствует список требований.");
     extracted.push(...result.requirements
@@ -434,22 +460,23 @@ async function modelReview(document, apiKey, model) {
   const partialReviews = [];
   for (const [index, chunk] of chunks.entries()) {
     console.log("Gemini: фрагментті тексеру, " + (index + 1) + "/" + chunks.length + ".");
-    partialReviews.push(await askGemini(
-      setPrompt(document, requirements, chunk), setSchema, apiKey, model
-    ));
+    partialReviews.push(await requestReview(setPrompt(document, requirements, chunk), setSchema));
   }
   if (partialReviews.length > 1) {
     console.log("Gemini: бүкіл талаптар жиынын қорытындылау.");
   }
   const review = partialReviews.length === 1
     ? partialReviews[0]
-    : await askGemini(
-      setSynthesisPrompt(document, requirements, partialReviews), setSchema, apiKey, model
+    : await requestReview(
+      setSynthesisPrompt(document, requirements, partialReviews), setSchema
     );
   review.title = title;
   review.findings = cleanFindings(review.findings).map((finding) =>
     verifyFinding(document, finding));
-  return { requirements, review };
+  const modelLabel = fallbackUsed
+    ? model + " → " + activeModel + " (резерв после HTTP 503)"
+    : activeModel;
+  return { requirements, review, modelLabel };
 }
 
 function agentVersion() {
@@ -589,8 +616,8 @@ async function main() {
   const document = await readDocument(input);
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) throw new Error("Не найден GEMINI_API_KEY. Заполните .env перед запуском.");
-  const modelLabel = (process.env.GEMINI_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
-  const { requirements, review } = await modelReview(document, apiKey, modelLabel);
+  const model = (process.env.GEMINI_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+  const { requirements, review, modelLabel } = await modelReview(document, apiKey, model);
   await fs.mkdir(path.dirname(path.resolve(output)), { recursive: true });
   await fs.writeFile(output, renderReport(document, requirements, review, modelLabel), "utf8");
   console.log("Отчёт сохранён: " + output);
