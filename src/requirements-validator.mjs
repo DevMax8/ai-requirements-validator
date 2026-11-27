@@ -145,6 +145,17 @@ function splitChunks(document) {
   return result;
 }
 
+function explicitlyLabeledRequirements(document) {
+  const labeled = [];
+  document.lines.forEach((line, index) => {
+    const match = line.match(
+      /^\s*(?:[-*+]\s*)?(?:\*\*)?([A-ZА-ЯЁ][A-ZА-ЯЁ0-9]*-\d+)\.(?:\*\*)?\s*(\S.*)$/iu
+    );
+    if (match) labeled.push({ source_id: match[1], quote: line.trim(), lineNumber: index + 1 });
+  });
+  return labeled;
+}
+
 function parseModelJson(text) {
   const fence = String.fromCharCode(96).repeat(3);
   const cleaned = text.trim()
@@ -282,6 +293,7 @@ function individualPrompt(document, chunk) {
     "Выдели атомарные обязательства: функциональные, нефункциональные, данные, интерфейс, интеграции,",
     "ограничения и обработку ошибок. Не считай заголовки, цели, примеры, диаграммы, подписи и пустые",
     "чек-листы требованиями. Сохрани оригинальный ID, если он есть, иначе source_id = «не указан».",
+    "Верни полный список требований из фрагмента. Каждый явно указанный ID обязателен; не пропускай ID и не объединяй разные ID.",
     "Цитата должна дословно совпадать с фрагментом, location должна содержать номер строки.",
     "Оцени однозначность, полноту, непротиворечивость, проверяемость, реализуемость, атомарность,",
     "прослеживаемость и необоснованные проектные решения. Не выдумывай проблему без опоры на цитату.",
@@ -290,6 +302,24 @@ function individualPrompt(document, chunk) {
     "",
     "Текст:",
     chunk.text
+  ].join("\n");
+}
+
+function targetedRequirementPrompt(document, requirement) {
+  return [
+    "Проведи статическую проверку одного требования, пропущенного при общем извлечении. Пиши по-русски.",
+    "Верни ровно один элемент requirements и сохрани ID: " + requirement.source_id + ".",
+    "Не пропускай требование и не добавляй другие требования.",
+    "Оцени ясность, полноту, однозначность, проверяемость, непротиворечивость, реализуемость и атомарность.",
+    "Для каждого замечания дай короткую дословную цитату из исходной строки, объяснение и конкретное исправление.",
+    "Если дефектов нет, верни findings=[] и status «соответствует».",
+    "",
+    "Документ: " + document.title,
+    "Источник: " + document.name + "; место: строка " + requirement.lineNumber + ".",
+    "Текст требования:",
+    requirement.lineNumber + ": " + requirement.quote,
+    "",
+    "Верни только JSON по схеме."
   ].join("\n");
 }
 
@@ -432,6 +462,38 @@ async function modelReview(document, apiKey, model) {
     extracted.push(...result.requirements
       .filter((item) => item && typeof item === "object")
       .map((item) => ({ ...item, _sourceChunkStart: chunk.start, _sourceChunkEnd: chunk.end })));
+  }
+  for (const labeled of explicitlyLabeledRequirements(document)) {
+    const targetId = labeled.source_id.toLocaleUpperCase("ru-RU");
+    const alreadyPresent = extracted.some((item) =>
+      String(item.source_id || "").trim().toLocaleUpperCase("ru-RU") === targetId);
+    if (alreadyPresent) continue;
+    console.log(
+      "Gemini: жалпы тізімде жоқ " + labeled.source_id + " ID-сін жеке тексеру."
+    );
+    const targeted = await requestReview(
+      targetedRequirementPrompt(document, labeled), individualSchema
+    );
+    const candidate = Array.isArray(targeted.requirements)
+      ? targeted.requirements.find((item) =>
+        String(item?.source_id || "").trim().toLocaleUpperCase("ru-RU") === targetId ||
+        Boolean(findQuote(
+          document, String(item?.quote || ""), labeled.lineNumber, labeled.lineNumber
+        )))
+      : null;
+    if (!candidate) {
+      throw new Error(
+        "Модель не вернула явно обозначенное требование " + labeled.source_id + "."
+      );
+    }
+    extracted.push({
+      ...candidate,
+      source_id: labeled.source_id,
+      quote: labeled.quote,
+      location: "строка " + labeled.lineNumber,
+      _sourceChunkStart: labeled.lineNumber,
+      _sourceChunkEnd: labeled.lineNumber
+    });
   }
   const requirements = extracted.map((item, index) => {
     const quote = String(item.quote || "");
