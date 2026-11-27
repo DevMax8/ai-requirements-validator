@@ -156,9 +156,19 @@ function parseModelJson(text) {
 }
 
 function getOutputText(payload) {
-  if (typeof payload.output_text === "string" && payload.output_text.trim()) return payload.output_text;
+  const interaction = payload?.interaction && typeof payload.interaction === "object"
+    ? payload.interaction
+    : payload;
+  if (typeof interaction?.output_text === "string" && interaction.output_text.trim()) {
+    return interaction.output_text;
+  }
   const parts = [];
-  for (const step of payload.output || []) {
+  const steps = Array.isArray(interaction?.steps)
+    ? interaction.steps
+    : Array.isArray(interaction?.output)
+      ? interaction.output
+      : [];
+  for (const step of steps) {
     if (!step || !["text", "model_output"].includes(step.type)) continue;
     if (typeof step.text === "string") parts.push(step.text);
     else if (typeof step.content === "string") parts.push(step.content);
@@ -166,7 +176,15 @@ function getOutputText(payload) {
       parts.push(...step.content.filter((part) => typeof part?.text === "string").map((part) => part.text));
     }
   }
-  if (!parts.length) throw new Error("В ответе Gemini не найден текстовый результат.");
+  if (!parts.length) {
+    const status = interaction?.status ? "; status=" + interaction.status : "";
+    const keys = interaction && typeof interaction === "object"
+      ? Object.keys(interaction).join(", ")
+      : typeof payload;
+    throw new Error(
+      "В ответе Gemini не найден текстовый результат" + status + "; поля ответа: " + keys + "."
+    );
+  }
   return parts.join("\n");
 }
 
