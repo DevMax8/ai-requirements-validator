@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 
 const VERSION = "0.1.0";
 const DEFAULT_MODEL = "gemini-3.8-flash";
-const DEFAULT_FALLBACK_MODEL = "gemini-3.6-flash";
+const DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 const API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 const CHUNK_LINES = 100;
 const CHUNK_CHARS = 11000;
