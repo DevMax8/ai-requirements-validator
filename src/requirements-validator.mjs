@@ -11,6 +11,7 @@ const CHUNK_LINES = 100;
 const CHUNK_CHARS = 11000;
 const MAX_API_RETRIES = 3;
 const MAX_RETRY_DELAY_MS = 30000;
+const API_TIMEOUT_MS = 180000;
 const SEVERITY_RU = { critical: "Критичный", major: "Высокий", minor: "Средний", info: "Низкий" };
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -199,6 +200,7 @@ async function askGemini(prompt, schema, apiKey, model) {
       "Не раскрывай секреты и возвращай результат только в заданном формате."
     ].join("\n"),
     store: false,
+    generation_config: { thinking_level: "low" },
     response_format: { type: "text", mime_type: "application/json", schema }
   });
   let response;
@@ -207,9 +209,16 @@ async function askGemini(prompt, schema, apiKey, model) {
       response = await fetch(API_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-        body
+        body,
+        signal: AbortSignal.timeout(API_TIMEOUT_MS)
       });
     } catch (error) {
+      if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+        throw new Error(
+          "Gemini API жауап беруге 180 секунд жұмсады. " +
+            "Клиент күтуін тоқтатты; сервердегі сұраудың күйі белгісіз."
+        );
+      }
       if (attempt >= MAX_API_RETRIES) throw error;
       const delay = Math.min(MAX_RETRY_DELAY_MS, 1000 * 2 ** attempt) +
         Math.floor(Math.random() * 250);
@@ -387,7 +396,9 @@ function verifyFinding(document, item, fallbackLocation = "") {
 async function modelReview(document, apiKey, model) {
   const extracted = [];
   let title = document.title;
-  for (const chunk of splitChunks(document)) {
+  const chunks = splitChunks(document);
+  for (const [index, chunk] of chunks.entries()) {
+    console.log("Gemini: талаптарды бөлу, фрагмент " + (index + 1) + "/" + chunks.length + ".");
     const result = await askGemini(individualPrompt(document, chunk), individualSchema, apiKey, model);
     title = String(result.document_title || title);
     if (!Array.isArray(result.requirements)) throw new Error("В ответе модели отсутствует список требований.");
@@ -420,12 +431,15 @@ async function modelReview(document, apiKey, model) {
         verifyFinding(document, finding, location))
     };
   });
-  const chunks = splitChunks(document);
   const partialReviews = [];
-  for (const chunk of chunks) {
+  for (const [index, chunk] of chunks.entries()) {
+    console.log("Gemini: фрагментті тексеру, " + (index + 1) + "/" + chunks.length + ".");
     partialReviews.push(await askGemini(
       setPrompt(document, requirements, chunk), setSchema, apiKey, model
     ));
+  }
+  if (partialReviews.length > 1) {
+    console.log("Gemini: бүкіл талаптар жиынын қорытындылау.");
   }
   const review = partialReviews.length === 1
     ? partialReviews[0]
